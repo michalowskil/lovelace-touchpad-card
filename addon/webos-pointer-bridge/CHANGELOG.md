@@ -1,5 +1,8 @@
 # webOS Pointer Bridge Changelog
 
+## 0.4.3
+- Keep the card pointer on the full TV screen after ThinQ or another remote has used the cursor. webOS gives full range to the newest network pointer socket and clamps an older one to a small area. The bridge now keeps an unused anchor session open, opens a fresh active session after about 1.5 seconds without input, and leaves the current session alone during a short lift-and-move.
+
 ## 0.4.2
 - Stop the bridge from using a full CPU core after the TV disconnects. A closed socket was treated as still open, so the reconnect loop never waited.
 

@@ -48,6 +48,15 @@ SCROLL_SCALE = 0.005
 IME_RESPONSE_TIMEOUT = 3
 TV_RETRY_SECONDS = 5
 TV_DOWN_LOG_INTERVAL = 15
+# webOS gives full pointer range to the newest networkinput socket. An older
+# socket stays clamped to a small area, which is what the card hits after ThinQ
+# or another client opens its own pointer socket. Keep one unused anchor
+# session open: closing every previous session makes the next reclaim clamp
+# again. Reclaim only after a longer pause, such as returning from ThinQ.
+# A short lift-and-move must keep the current session, otherwise the cursor
+# alternates between full screen and a small area.
+POINTER_RECLAIM_IDLE_SECONDS = 1.5
+POINTER_RECLAIM_MIN_INTERVAL = 0.35
 
 
 class WebOSPointerBridge:
@@ -75,12 +84,19 @@ class WebOSPointerBridge:
         self.session_ws: Optional[ClientConnection] = None
         self.pointer_ws: Optional[ClientConnection] = None
         self.ime_ws: Optional[ClientConnection] = None
+        self.anchor_session_ws: Optional[ClientConnection] = None
+        self.anchor_pointer_ws: Optional[ClientConnection] = None
+        self._anchor_drain_tasks: list[asyncio.Task] = []
         self._ime_failed = False
         self._connect_lock = asyncio.Lock()
         self._session_request_lock = asyncio.Lock()
         self._scroll_rem_x = 0.0
         self._scroll_rem_y = 0.0
         self._last_down_log = 0.0
+        self._last_pointer_input = 0.0
+        self._last_pointer_reclaim = 0.0
+        self._pointer_watch_id = 0
+        self._pointer_reclaiming = False
 
     async def start(self) -> None:
         self._load_client_key()
@@ -122,21 +138,50 @@ class WebOSPointerBridge:
                 await asyncio.sleep(TV_RETRY_SECONDS)
 
     async def _wait_until_tv_drops(self) -> None:
-        pointer = self.pointer_ws
-        session = self.session_ws
-        waiters = []
-        if pointer is not None:
-            waiters.append(asyncio.create_task(pointer.wait_closed()))
-        if session is not None:
-            waiters.append(asyncio.create_task(session.wait_closed()))
-        if not waiters:
+        while True:
+            watch_id = self._pointer_watch_id
+            pointer = self.pointer_ws
+            session = self.session_ws
+            anchor_pointer = self.anchor_pointer_ws
+            anchor_session = self.anchor_session_ws
+            waiters = []
+            if pointer is not None:
+                waiters.append(asyncio.create_task(pointer.wait_closed()))
+            if session is not None:
+                waiters.append(asyncio.create_task(session.wait_closed()))
+            if anchor_pointer is not None:
+                waiters.append(asyncio.create_task(anchor_pointer.wait_closed()))
+            if anchor_session is not None:
+                waiters.append(asyncio.create_task(anchor_session.wait_closed()))
+            if not waiters:
+                # A reclaim briefly clears both sockets. Wait for the
+                # replacement instead of treating that gap as a TV drop.
+                await asyncio.sleep(0.05)
+                if self._pointer_reclaiming or self._pointer_watch_id != watch_id:
+                    continue
+                return
+            try:
+                done, _pending = await asyncio.wait(
+                    waiters,
+                    timeout=0.25,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+            if (
+                self._pointer_reclaiming
+                or self._pointer_watch_id != watch_id
+                or pointer is not self.pointer_ws
+                or session is not self.session_ws
+                or anchor_pointer is not self.anchor_pointer_ws
+                or anchor_session is not self.anchor_session_ws
+            ):
+                continue
+            if not done:
+                continue
             return
-        try:
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for waiter in waiters:
-                waiter.cancel()
-            await asyncio.gather(*waiters, return_exceptions=True)
 
     async def _handle_client(self, ws: ServerConnection) -> None:
         logging.info("Client connected: %s", ws.remote_address)
@@ -224,8 +269,14 @@ class WebOSPointerBridge:
         except ConnectionClosed:
             pass
 
+    def _socket_is_up(self, conn: Optional[ClientConnection]) -> bool:
+        return conn is not None and not self._is_closed(conn)
+
     def _pointer_is_up(self) -> bool:
-        return self.pointer_ws is not None and not self._is_closed(self.pointer_ws)
+        return self._socket_is_up(self.pointer_ws)
+
+    def _anchor_is_up(self) -> bool:
+        return self._socket_is_up(self.anchor_session_ws) and self._socket_is_up(self.anchor_pointer_ws)
 
     def _log_tv_down(self) -> None:
         now = time.monotonic()
@@ -233,6 +284,35 @@ class WebOSPointerBridge:
             return
         self._last_down_log = now
         logging.warning("TV %s is not connected; pointer commands are waiting for it", self.name)
+
+    async def _claim_pointer_for_input(self) -> None:
+        now = time.monotonic()
+        if self._last_pointer_input:
+            idle = now - self._last_pointer_input
+        elif self._last_pointer_reclaim:
+            idle = now - self._last_pointer_reclaim
+        else:
+            idle = 0.0
+        self._last_pointer_input = now
+        session_down = self.session_ws is None or self._is_closed(self.session_ws)
+        if not self._pointer_is_up() or session_down or not self._anchor_is_up():
+            try:
+                await self.ensure_pointer()
+                self._last_pointer_reclaim = time.monotonic()
+            except Exception:
+                self._log_tv_down()
+            return
+        if idle < POINTER_RECLAIM_IDLE_SECONDS:
+            return
+        if self._last_pointer_reclaim and (now - self._last_pointer_reclaim) < POINTER_RECLAIM_IDLE_SECONDS:
+            return
+        try:
+            await self.reclaim_pointer()
+            self._last_pointer_reclaim = time.monotonic()
+        except Exception:
+            logging.exception("Failed to reclaim webOS pointer socket")
+            async with self._connect_lock:
+                await self._teardown_pointer()
 
     async def _send_pointer(self, payload: str) -> None:
         ws = self.pointer_ws
@@ -269,6 +349,7 @@ class WebOSPointerBridge:
         return chunks or [(0, 0)]
 
     async def _send_move(self, dx: float, dy: float) -> None:
+        await self._claim_pointer_for_input()
         for chunk_dx, chunk_dy in self._chunk_pointer_delta(dx, dy):
             cmd = f"type:move\ndx:{chunk_dx}\ndy:{chunk_dy}\n\n"
             await self._send_pointer(cmd)
@@ -287,11 +368,13 @@ class WebOSPointerBridge:
         if scaled_dx == 0 and scaled_dy == 0:
             return
 
+        await self._claim_pointer_for_input()
         for chunk_dx, chunk_dy in self._chunk_pointer_delta(scaled_dx, scaled_dy):
             cmd = f"type:scroll\ndx:{chunk_dx}\ndy:{chunk_dy}\n\n"
             await self._send_pointer(cmd)
 
     async def _send_click(self) -> None:
+        await self._claim_pointer_for_input()
         await self._send_pointer("type:click\n\n")
 
     async def _send_text(self, text: str) -> None:
@@ -303,6 +386,7 @@ class WebOSPointerBridge:
         if await self._send_text_request(text):
             return
         safe = text.replace("\n", "\\n")
+        await self._claim_pointer_for_input()
         await self._send_pointer(f"type:text\ntext:{safe}\n\n")
 
     async def _session_request(self, request_id: str, uri: str, payload: dict | None = None) -> dict:
@@ -358,6 +442,7 @@ class WebOSPointerBridge:
             for n in name:
                 await self._send_button(n)
             return
+        await self._claim_pointer_for_input()
         await self._send_pointer(f"type:button\nname:{name}\n\n")
 
     async def _send_key(self, key: str) -> None:
@@ -518,7 +603,7 @@ class WebOSPointerBridge:
 
     async def ensure_pointer(self) -> None:
         async with self._connect_lock:
-            if self._pointer_is_up():
+            if self._pointer_is_up() and self._anchor_is_up():
                 return
             await self._teardown_pointer()
             self._ime_failed = False
@@ -528,6 +613,48 @@ class WebOSPointerBridge:
                 await self._teardown_pointer()
                 raise
 
+    async def reclaim_pointer(self) -> None:
+        """Open a new active session while the anchor session stays open.
+
+        webOS gives full range to the newest socket only while an older socket
+        remains open. Closing that older socket makes the next reclaim clamp.
+        """
+        async with self._connect_lock:
+            if not self._anchor_is_up():
+                await self._teardown_pointer()
+                self._ime_failed = False
+                await self._connect_pointer()
+                logging.info("Reclaimed webOS pointer socket for %s", self.name)
+                return
+            self._pointer_reclaiming = True
+            self._pointer_watch_id += 1
+            old_pointer = self.pointer_ws
+            old_ime = self.ime_ws
+            old_session = self.session_ws
+            self.pointer_ws = None
+            self.ime_ws = None
+            self.session_ws = None
+            try:
+                self._ime_failed = False
+                await self._connect_active_pointer()
+                self._last_pointer_reclaim = time.monotonic()
+                logging.info("Reclaimed webOS pointer socket for %s", self.name)
+            except Exception:
+                await self._teardown_active_pointer()
+                self.pointer_ws = old_pointer
+                self.ime_ws = old_ime
+                self.session_ws = old_session
+                raise
+            finally:
+                self._pointer_reclaiming = False
+            for conn in (old_pointer, old_ime, old_session):
+                if conn is None:
+                    continue
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+
     async def ensure_ime(self) -> None:
         async with self._connect_lock:
             if self._ime_failed:
@@ -536,12 +663,12 @@ class WebOSPointerBridge:
                 return
             await self._connect_ime()
 
-    async def _connect_pointer(self) -> None:
-        async def _open_session(use_ssl: bool, port: int):
+    async def _open_session(self) -> ClientConnection:
+        async def _connect(use_ssl: bool, port: int):
             uri = f"{'wss' if use_ssl else 'ws'}://{self.tv_host}:{port}"
             ssl_ctx = ssl._create_unverified_context() if use_ssl else None
             logging.info("Connecting to webOS at %s", uri)
-            kwargs = {"ssl": ssl_ctx}
+            kwargs = {"ssl": ssl_ctx, "ping_interval": None}
             origin_header = self._origin_header(send_default=False)
             if origin_header:
                 kwargs["origin"] = origin_header
@@ -550,31 +677,78 @@ class WebOSPointerBridge:
         session_use_ssl = self.use_ssl
         session_port = self.tv_port
         try:
-            self.session_ws = await _open_session(session_use_ssl, session_port)
+            return await _connect(session_use_ssl, session_port)
         except (InvalidMessage, ConnectionRefusedError, OSError) as err:
             if session_use_ssl:
                 raise
             # Fallback: many TVs require wss on 3001; try that automatically.
             fallback_port = 3001 if session_port == 3000 else session_port + 1
             logging.warning("Plain WS failed (%s); retrying with wss on port %s", err, fallback_port)
-            session_use_ssl = True
-            session_port = fallback_port
-            self.session_ws = await _open_session(session_use_ssl, session_port)
+            return await _connect(True, fallback_port)
 
+    async def _connect_pointer(self) -> None:
+        await self._connect_anchor()
+        await self._connect_active_pointer()
+        self._last_pointer_reclaim = time.monotonic()
+
+    async def _connect_anchor(self) -> None:
+        session = await self._open_session()
+        try:
+            await self._register_on(session)
+            pointer = await self._open_pointer_on(session)
+        except Exception:
+            await self._close_quietly(session)
+            raise
+        self.anchor_session_ws = session
+        self.anchor_pointer_ws = pointer
+        self._anchor_drain_tasks = [
+            asyncio.create_task(self._drain_socket(session)),
+            asyncio.create_task(self._drain_socket(pointer)),
+        ]
+        logging.info("Anchor pointer socket established for %s", self.name)
+
+    async def _connect_active_pointer(self) -> None:
+        self.session_ws = await self._open_session()
         await self._register()
-        socket_path = await self._get_pointer_socket()
+        await self._open_pointer_socket()
+
+    async def _open_pointer_on(self, session: ClientConnection) -> ClientConnection:
+        await session.send(json.dumps({"id": "pointer_0", "type": "request", "uri": POINTER_URI}))
+        while True:
+            resp = json.loads(await asyncio.wait_for(session.recv(), timeout=8))
+            if resp.get("id") == "pointer_0":
+                break
+        socket_path = resp.get("payload", {}).get("socketPath", "")
         if not socket_path:
             raise ConnectionError("No pointer socket path returned by TV")
-
         ptr_ssl = ssl._create_unverified_context() if socket_path.startswith("wss://") else None
         origin_header = self._origin_header()
-        # The pointer resource socket often ignores WebSocket pings; a missed pong
-        # closes an otherwise usable cursor. Detect a dead TV on the next send.
         connect_kwargs = {"ssl": ptr_ssl, "ping_interval": None}
         if origin_header:
             connect_kwargs["origin"] = origin_header
-        self.pointer_ws = await websockets.connect(socket_path, **connect_kwargs)
+        pointer = await websockets.connect(socket_path, **connect_kwargs)
         logging.info("Pointer socket established: %s", socket_path)
+        return pointer
+
+    async def _open_pointer_socket(self) -> None:
+        if not self.session_ws:
+            raise ConnectionError("webOS session not available")
+        self.pointer_ws = await self._open_pointer_on(self.session_ws)
+
+    async def _drain_socket(self, ws: ClientConnection) -> None:
+        try:
+            async for _ in ws:
+                pass
+        except Exception:
+            pass
+
+    async def _close_quietly(self, conn: Optional[ClientConnection]) -> None:
+        if conn is None:
+            return
+        try:
+            await conn.close()
+        except Exception:
+            pass
 
     async def _connect_ime(self) -> None:
         if not self.session_ws or self._ime_failed:
@@ -610,6 +784,11 @@ class WebOSPointerBridge:
             self.ime_ws = None
 
     async def _register(self) -> None:
+        if not self.session_ws:
+            raise ConnectionError("webOS session not available")
+        await self._register_on(self.session_ws)
+
+    async def _register_on(self, session: ClientConnection) -> None:
         payload = {
             "forcePairing": False,
             "pairingType": "PROMPT",
@@ -631,10 +810,10 @@ class WebOSPointerBridge:
             payload["client-key"] = self.client_key
 
         msg = {"id": "register_0", "type": "register", "payload": payload}
-        await self.session_ws.send(json.dumps(msg))
+        await session.send(json.dumps(msg))
 
         while True:
-            resp_raw = await self.session_ws.recv()
+            resp_raw = await session.recv()
             resp = json.loads(resp_raw)
             if resp.get("type") == "registered":
                 new_key = resp.get("payload", {}).get("client-key")
@@ -651,33 +830,30 @@ class WebOSPointerBridge:
 
             raise ConnectionError(f"Register failed: {resp}")
 
-    async def _get_pointer_socket(self) -> str:
-        msg = {"id": "pointer_0", "type": "request", "uri": POINTER_URI}
-        await self.session_ws.send(json.dumps(msg))
-        resp_raw = await self.session_ws.recv()
-        resp = json.loads(resp_raw)
-        return resp.get("payload", {}).get("socketPath", "")
-
-    async def _teardown_pointer(self) -> None:
-        if self.pointer_ws:
-            try:
-                await self.pointer_ws.close()
-            except Exception:
-                pass
-        if self.ime_ws:
-            try:
-                await self.ime_ws.close()
-            except Exception:
-                pass
-        if self.session_ws:
-            try:
-                await self.session_ws.close()
-            except Exception:
-                pass
+    async def _teardown_active_pointer(self) -> None:
+        await self._close_quietly(self.pointer_ws)
+        await self._close_quietly(self.ime_ws)
+        await self._close_quietly(self.session_ws)
         self.pointer_ws = None
         self.ime_ws = None
         self.session_ws = None
         self._ime_failed = False
+
+    async def _teardown_anchor(self) -> None:
+        for task in self._anchor_drain_tasks:
+            task.cancel()
+        if self._anchor_drain_tasks:
+            await asyncio.gather(*self._anchor_drain_tasks, return_exceptions=True)
+        self._anchor_drain_tasks = []
+        await self._close_quietly(self.anchor_pointer_ws)
+        await self._close_quietly(self.anchor_session_ws)
+        self.anchor_pointer_ws = None
+        self.anchor_session_ws = None
+
+    async def _teardown_pointer(self) -> None:
+        self._pointer_watch_id += 1
+        await self._teardown_active_pointer()
+        await self._teardown_anchor()
 
     async def _teardown_ime(self) -> None:
         if self.ime_ws:
