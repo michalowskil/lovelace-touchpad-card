@@ -50,11 +50,12 @@ TV_RETRY_SECONDS = 5
 TV_DOWN_LOG_INTERVAL = 15
 # webOS gives full pointer range to the newest networkinput socket. An older
 # socket stays clamped to a small area, which is what the card hits after ThinQ
-# or another client opens its own pointer socket. Keep one unused anchor
-# session open: closing every previous session makes the next reclaim clamp
-# again. Reclaim only after a longer pause, such as returning from ThinQ.
-# A short lift-and-move must keep the current session, otherwise the cursor
-# alternates between full screen and a small area.
+# or another client opens its own pointer socket. This firmware also keeps a
+# lone session, or a pair of sessions, clamped. Keep two unused spare
+# sessions plus the active session, and never drop back to two. After a
+# pause, open a newer active session and close only the previous active one.
+# A short lift-and-move must keep the current session.
+POINTER_MIN_SESSIONS = 3
 POINTER_RECLAIM_IDLE_SECONDS = 1.5
 POINTER_RECLAIM_MIN_INTERVAL = 0.35
 
@@ -84,9 +85,7 @@ class WebOSPointerBridge:
         self.session_ws: Optional[ClientConnection] = None
         self.pointer_ws: Optional[ClientConnection] = None
         self.ime_ws: Optional[ClientConnection] = None
-        self.anchor_session_ws: Optional[ClientConnection] = None
-        self.anchor_pointer_ws: Optional[ClientConnection] = None
-        self._anchor_drain_tasks: list[asyncio.Task] = []
+        self._spare_sessions: list[dict] = []
         self._ime_failed = False
         self._connect_lock = asyncio.Lock()
         self._session_request_lock = asyncio.Lock()
@@ -142,17 +141,19 @@ class WebOSPointerBridge:
             watch_id = self._pointer_watch_id
             pointer = self.pointer_ws
             session = self.session_ws
-            anchor_pointer = self.anchor_pointer_ws
-            anchor_session = self.anchor_session_ws
+            spare_sessions = list(self._spare_sessions)
             waiters = []
             if pointer is not None:
                 waiters.append(asyncio.create_task(pointer.wait_closed()))
             if session is not None:
                 waiters.append(asyncio.create_task(session.wait_closed()))
-            if anchor_pointer is not None:
-                waiters.append(asyncio.create_task(anchor_pointer.wait_closed()))
-            if anchor_session is not None:
-                waiters.append(asyncio.create_task(anchor_session.wait_closed()))
+            for spare in spare_sessions:
+                spare_pointer = spare.get("pointer")
+                spare_session = spare.get("session")
+                if spare_pointer is not None:
+                    waiters.append(asyncio.create_task(spare_pointer.wait_closed()))
+                if spare_session is not None:
+                    waiters.append(asyncio.create_task(spare_session.wait_closed()))
             if not waiters:
                 # A reclaim briefly clears both sockets. Wait for the
                 # replacement instead of treating that gap as a TV drop.
@@ -175,8 +176,7 @@ class WebOSPointerBridge:
                 or self._pointer_watch_id != watch_id
                 or pointer is not self.pointer_ws
                 or session is not self.session_ws
-                or anchor_pointer is not self.anchor_pointer_ws
-                or anchor_session is not self.anchor_session_ws
+                or spare_sessions != self._spare_sessions
             ):
                 continue
             if not done:
@@ -275,8 +275,21 @@ class WebOSPointerBridge:
     def _pointer_is_up(self) -> bool:
         return self._socket_is_up(self.pointer_ws)
 
-    def _anchor_is_up(self) -> bool:
-        return self._socket_is_up(self.anchor_session_ws) and self._socket_is_up(self.anchor_pointer_ws)
+    def _spare_is_up(self, spare: dict) -> bool:
+        return self._socket_is_up(spare.get("session")) and self._socket_is_up(spare.get("pointer"))
+
+    def _live_spare_count(self) -> int:
+        return sum(1 for spare in self._spare_sessions if self._spare_is_up(spare))
+
+    def _live_session_count(self) -> int:
+        count = self._live_spare_count()
+        if self._pointer_is_up() and self.session_ws is not None and not self._is_closed(self.session_ws):
+            count += 1
+        return count
+
+    def _spares_are_up(self) -> bool:
+        needed = POINTER_MIN_SESSIONS - 1
+        return self._live_spare_count() >= needed and all(self._spare_is_up(spare) for spare in self._spare_sessions)
 
     def _log_tv_down(self) -> None:
         now = time.monotonic()
@@ -295,7 +308,7 @@ class WebOSPointerBridge:
             idle = 0.0
         self._last_pointer_input = now
         session_down = self.session_ws is None or self._is_closed(self.session_ws)
-        if not self._pointer_is_up() or session_down or not self._anchor_is_up():
+        if not self._pointer_is_up() or session_down or not self._spares_are_up():
             try:
                 await self.ensure_pointer()
                 self._last_pointer_reclaim = time.monotonic()
@@ -603,7 +616,13 @@ class WebOSPointerBridge:
 
     async def ensure_pointer(self) -> None:
         async with self._connect_lock:
-            if self._pointer_is_up() and self._anchor_is_up():
+            session_up = self.session_ws is not None and not self._is_closed(self.session_ws)
+            if self._pointer_is_up() and session_up and self._spares_are_up():
+                return
+            if self._pointer_is_up() and session_up:
+                await self._drop_dead_spares()
+                await self._fill_spares(POINTER_MIN_SESSIONS - 1)
+                await self._replace_active_keep_spares()
                 return
             await self._teardown_pointer()
             self._ime_failed = False
@@ -614,13 +633,15 @@ class WebOSPointerBridge:
                 raise
 
     async def reclaim_pointer(self) -> None:
-        """Open a new active session while the anchor session stays open.
+        """Open a newer active session and keep the previous sessions open.
 
-        webOS gives full range to the newest socket only while an older socket
-        remains open. Closing that older socket makes the next reclaim clamp.
+        This TV keeps one or two network pointer sessions clamped. Three live
+        sessions give the newest one full range. Closing back down to two
+        makes the next pause alternate between full screen and a small area.
         """
         async with self._connect_lock:
-            if not self._anchor_is_up():
+            session_up = self.session_ws is not None and not self._is_closed(self.session_ws)
+            if not self._pointer_is_up() or not session_up:
                 await self._teardown_pointer()
                 self._ime_failed = False
                 await self._connect_pointer()
@@ -628,32 +649,14 @@ class WebOSPointerBridge:
                 return
             self._pointer_reclaiming = True
             self._pointer_watch_id += 1
-            old_pointer = self.pointer_ws
-            old_ime = self.ime_ws
-            old_session = self.session_ws
-            self.pointer_ws = None
-            self.ime_ws = None
-            self.session_ws = None
             try:
-                self._ime_failed = False
-                await self._connect_active_pointer()
+                await self._drop_dead_spares()
+                await self._fill_spares(POINTER_MIN_SESSIONS - 1)
+                await self._replace_active_keep_spares()
                 self._last_pointer_reclaim = time.monotonic()
                 logging.info("Reclaimed webOS pointer socket for %s", self.name)
-            except Exception:
-                await self._teardown_active_pointer()
-                self.pointer_ws = old_pointer
-                self.ime_ws = old_ime
-                self.session_ws = old_session
-                raise
             finally:
                 self._pointer_reclaiming = False
-            for conn in (old_pointer, old_ime, old_session):
-                if conn is None:
-                    continue
-                try:
-                    await conn.close()
-                except Exception:
-                    pass
 
     async def ensure_ime(self) -> None:
         async with self._connect_lock:
@@ -687,11 +690,11 @@ class WebOSPointerBridge:
             return await _connect(True, fallback_port)
 
     async def _connect_pointer(self) -> None:
-        await self._connect_anchor()
+        await self._fill_spares(POINTER_MIN_SESSIONS - 1)
         await self._connect_active_pointer()
         self._last_pointer_reclaim = time.monotonic()
 
-    async def _connect_anchor(self) -> None:
+    async def _open_spare_session(self) -> dict:
         session = await self._open_session()
         try:
             await self._register_on(session)
@@ -699,13 +702,58 @@ class WebOSPointerBridge:
         except Exception:
             await self._close_quietly(session)
             raise
-        self.anchor_session_ws = session
-        self.anchor_pointer_ws = pointer
-        self._anchor_drain_tasks = [
-            asyncio.create_task(self._drain_socket(session)),
-            asyncio.create_task(self._drain_socket(pointer)),
-        ]
-        logging.info("Anchor pointer socket established for %s", self.name)
+        spare = {
+            "session": session,
+            "pointer": pointer,
+            "drains": [
+                asyncio.create_task(self._drain_socket(session)),
+                asyncio.create_task(self._drain_socket(pointer)),
+            ],
+        }
+        logging.info("Spare pointer socket established for %s", self.name)
+        return spare
+
+    async def _fill_spares(self, needed: int) -> None:
+        while self._live_spare_count() < needed:
+            self._spare_sessions.append(await self._open_spare_session())
+
+    async def _drop_dead_spares(self) -> None:
+        live = []
+        for spare in self._spare_sessions:
+            if self._spare_is_up(spare):
+                live.append(spare)
+            else:
+                await self._close_spare(spare)
+        self._spare_sessions = live
+
+    async def _close_spare(self, spare: dict) -> None:
+        for task in spare.get("drains") or []:
+            task.cancel()
+        drains = spare.get("drains") or []
+        if drains:
+            await asyncio.gather(*drains, return_exceptions=True)
+        await self._close_quietly(spare.get("pointer"))
+        await self._close_quietly(spare.get("session"))
+
+    async def _replace_active_keep_spares(self) -> None:
+        old_pointer = self.pointer_ws
+        old_ime = self.ime_ws
+        old_session = self.session_ws
+        self.pointer_ws = None
+        self.ime_ws = None
+        self.session_ws = None
+        try:
+            self._ime_failed = False
+            await self._connect_active_pointer()
+        except Exception:
+            await self._teardown_active_pointer()
+            self.pointer_ws = old_pointer
+            self.ime_ws = old_ime
+            self.session_ws = old_session
+            raise
+        await self._close_quietly(old_pointer)
+        await self._close_quietly(old_ime)
+        await self._close_quietly(old_session)
 
     async def _connect_active_pointer(self) -> None:
         self.session_ws = await self._open_session()
@@ -839,21 +887,16 @@ class WebOSPointerBridge:
         self.session_ws = None
         self._ime_failed = False
 
-    async def _teardown_anchor(self) -> None:
-        for task in self._anchor_drain_tasks:
-            task.cancel()
-        if self._anchor_drain_tasks:
-            await asyncio.gather(*self._anchor_drain_tasks, return_exceptions=True)
-        self._anchor_drain_tasks = []
-        await self._close_quietly(self.anchor_pointer_ws)
-        await self._close_quietly(self.anchor_session_ws)
-        self.anchor_pointer_ws = None
-        self.anchor_session_ws = None
+    async def _teardown_spares(self) -> None:
+        spares = self._spare_sessions
+        self._spare_sessions = []
+        for spare in spares:
+            await self._close_spare(spare)
 
     async def _teardown_pointer(self) -> None:
         self._pointer_watch_id += 1
         await self._teardown_active_pointer()
-        await self._teardown_anchor()
+        await self._teardown_spares()
 
     async def _teardown_ime(self) -> None:
         if self.ime_ws:

@@ -388,8 +388,8 @@ The card dims the phone that reports the screen brightness sensor, then restores
   - **Highlights**: Installation instructions now cover HACS and Marketplace.
 - **Windows Backend:** latest `v0.5.1` — see [backend/CHANGELOG.md](backend/CHANGELOG.md).
   - **Highlights**: Tray update checks now track the Windows backend version, so card-only releases do not notify Windows users.
-- **webOS Bridge Backend (HA Add-On & Container):** latest `v0.4.3` — see [addon/webos-pointer-bridge/CHANGELOG.md](addon/webos-pointer-bridge/CHANGELOG.md).
-  - **Highlights**: The card keeps full-screen pointer range after ThinQ or another remote has used the cursor.
+- **webOS Bridge Backend (HA Add-On & Container):** latest `v0.4.4` — see [addon/webos-pointer-bridge/CHANGELOG.md](addon/webos-pointer-bridge/CHANGELOG.md).
+  - **Highlights**: After a 2-3 second pause the card pointer stays on the full TV screen instead of alternating with a small clamped area.
 
 ## Screenshots
 
